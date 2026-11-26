@@ -1,4 +1,4 @@
-# Loja em Dia
+# MR. Água
 
 PDV offline e gestão web em português, com um caixa ativo por loja. O ambiente começa vazio e usa um banco de testes próprio.
 
@@ -12,7 +12,7 @@ O PWA armazena dados e operações pendentes no IndexedDB. Aguarde a primeira ab
 
 O servidor atende somente loopback por padrão. Para homologação pela rede, sirva o Node atrás de um proxy HTTPS, defina `LOJA_TOKEN` como uma chave longa e informe-a em **Caixa → Chave de acesso**. Se houver necessidade de expor o bind na rede privada, configure `HOST`. Use `DATABASE_URL` apontando para um PostgreSQL exclusivo de homologação quando houver infraestrutura disponível. Sem essa variável, o PostgreSQL embarcado (PGlite) persiste em `data/staging`. A aplicação serve uma loja por banco e a chave dá acesso ao ambiente inteiro.
 
-Em outro navegador, basta informar a chave para consultar o painel. As alterações são gravadas pelo aparelho ativo, inclusive as configurações financeiras. Para trocar o aparelho, sincronize a fila, use **Liberar aparelho** e depois ative o novo.
+Varios celulares podem operar simultaneamente no mesmo caixa. Conecte cada PDV com a chave da loja; nao e necessario liberar outro aparelho. As operacoes sao sincronizadas em transacoes e identificadas para impedir duplicidade. Sem internet, cada celular registra sua fila local; ao reconectar, o servidor valida as operacoes contra o saldo atualizado.
 
 ## Supabase
 

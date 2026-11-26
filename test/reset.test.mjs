@@ -1,0 +1,27 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {randomUUID} from 'node:crypto';
+process.env.LOJA_MEMORY='1';process.env.DATABASE_URL='';process.env.APP_MODE='admin';process.env.VERCEL='';
+const {handleRequest,createOwner}=await import('../server.mjs');
+test('conta comum pode usar a gestão e zerar com confirmação',async t=>{
+ await createOwner('reset@example.com','test-password');
+ const server=createServer(handleRequest);await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>server.close());
+ const origin='http://127.0.0.1:'+server.address().port;
+ let cookie='';
+ const post=(path,data)=>fetch(origin+'/api/'+path,{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(data)});
+ assert.equal((await post('reset',{confirmation:'ZERAR SISTEMA'})).status,401);
+ const login=await post('auth',{action:'login',email:'reset@example.com',password:'test-password'});assert.equal(login.status,200);cookie=login.headers.get('set-cookie').split(';')[0];
+ assert.equal((await post('users',{action:'create',email:'operator@example.com',password:'test-password'})).status,200);
+ const operator=await post('auth',{action:'login',email:'operator@example.com',password:'test-password'});
+ assert.equal(operator.status,200);cookie=operator.headers.get('set-cookie').split(';')[0];
+ assert.equal((await post('users',{action:'list'})).status,200);
+ const operation={id:randomUUID(),date:'2026-11-24',type:'product',data:{name:'Teste',cost:100,price:200,markup:10000}};
+ assert.equal((await post('sync',{operation})).status,200);
+ assert.equal((await post('reset',{confirmation:'errado'})).status,400);
+ const response=await post('reset',{confirmation:'ZERAR SISTEMA'});assert.equal(response.status,200);
+ const data=await response.json();assert.deepEqual(data.state.products,{});assert.deepEqual(data.state.ledger,[]);assert.ok(data.state.resetVersion);
+ assert.equal((await post('sync',{operation:{...operation,id:randomUUID()}})).status,410);
+ assert.equal((await post('sync',{operation:{...operation,id:randomUUID()},resetVersion:data.state.resetVersion})).status,200);
+ const months=await fetch(origin+'/api/monthly',{headers:{Cookie:cookie}});assert.equal(months.status,200);assert.deepEqual(await months.json(),[]);
+});

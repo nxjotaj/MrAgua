@@ -1,0 +1,7 @@
+.env
+.env.*
+data
+mobile
+test
+dist
+node_modules

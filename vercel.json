@@ -1,0 +1,10 @@
+{
+  "framework": null,
+  "regions": ["gru1"],
+  "buildCommand": "node vercel-build.mjs",
+  "outputDirectory": "dist",
+  "rewrites": [{ "source": "/pdv", "destination": "/index.html" }],
+  "headers": [
+    { "source": "/sw.js", "headers": [{ "key": "Cache-Control", "value": "no-cache" }] }
+  ]
+}

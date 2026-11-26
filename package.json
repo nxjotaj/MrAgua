@@ -1,1 +1,1 @@
-{"name":"loja-pdv","private":true,"type":"module","scripts":{"start":"node --env-file-if-exists=.env server.mjs","test":"node --test"},"dependencies":{"@electric-sql/pglite":"0.3.15","pg":"8.16.3","@zxing/browser":"0.1.5"}}
+{"name":"loja-pdv","private":true,"type":"module","scripts":{"start":"node --env-file-if-exists=.env server.mjs","test":"node --test"},"dependencies":{"@electric-sql/pglite":"0.3.15","@zxing/browser":"0.1.5","exceljs":"4.4.0","pdf-lib":"1.17.1","pg":"8.16.3"}}
