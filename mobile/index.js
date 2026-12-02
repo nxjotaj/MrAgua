@@ -40,7 +40,7 @@ function App(){
       }
       if(action==='api'){
         if(!/^https:\/\//.test(server))throw new Error('Configure a URL HTTPS do servidor no app.');
-        if(!['state','sync'].includes(data.path))throw new Error('Rota inválida.');
+        if(!['state','sync'].includes(data.path.split('?')[0]))throw new Error('Rota inválida.');
         const response=await fetch(server+'/api/'+data.path,{method:data.body?'POST':'GET',headers:{'Content-Type':'application/json',...(data.token?{Authorization:'Bearer '+data.token}:{}),...(data.device?{'X-PDV-Device':data.device}:{})},body:data.body?JSON.stringify(data.body):undefined});
         const result=await response.json();
         if(!response.ok)return reply(id,null,result.error,response.status);

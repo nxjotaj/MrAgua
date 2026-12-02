@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {randomUUID} from 'node:crypto';
+import {day} from '../public/core.mjs';
+import {applyPatch} from '../public/state-patch.mjs';
 
 test('sincronização HTTP é idempotente e permite varios aparelhos ativos',async t=>{
   const port=4128;
@@ -29,6 +31,16 @@ test('sincronização HTTP é idempotente e permite varios aparelhos ativos',asy
   const state=await (await fetch(url+'/api/state',{headers:{Authorization:'Bearer test','X-PDV-Device':second}})).json();
   assert.equal(state.state.products[operation.id].stock,12);
   assert.equal(state.device,second);
+  const getSince=since=>fetch(url+'/api/state?'+new URLSearchParams({since,day:day()}),{headers:{Authorization:'Bearer test','X-PDV-Device':second}});
+  const unchanged=await (await getSince(state.updated)).json();
+  assert.equal(unchanged.state,undefined);
+  assert.equal(unchanged.patch,undefined);
+  const next={...entry,id:randomUUID(),data:{...entry.data,qty:1}};
+  assert.equal((await post({device,operation:next})).status,200);
+  const changed=await (await getSince(state.updated)).json();
+  assert.equal(changed.state,undefined);
+  assert.equal(changed.patch.append.length,1);
+  assert.equal(applyPatch(state.state,changed.patch).products[operation.id].stock,13);
   assert.equal((await post({device,release:true})).status,200);
   assert.equal((await post({device:second})).status,200);
 });

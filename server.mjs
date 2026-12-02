@@ -1,10 +1,11 @@
 import {createServer} from 'node:http';
 import {mkdir,readFile} from 'node:fs/promises';
-import {randomUUID,timingSafeEqual} from 'node:crypto';
+import {createHash,randomUUID,timingSafeEqual} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
 import {PGlite} from '@electric-sql/pglite';
 import pg from 'pg';
 import {apply,day,empty,materializeRecurring} from './public/core.mjs';
+import {statePatch} from './public/state-patch.mjs';
 import {createAuth} from './auth.mjs';
 import {monthlySummary,monthlyPdf} from './monthly.mjs';
 
@@ -42,6 +43,15 @@ async function transaction(run) {
   finally {client.release();}
 }
 const auth=createAuth(db,prefix,transaction,hosted,fail);
+async function savePhoto(tx,image){
+  if(!image?.startsWith('data:'))return image;
+  const match=/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(image);
+  if(!match)throw fail(422,'Formato da foto inválido.');
+  const hash=createHash('sha256').update(image).digest('hex');
+  await tx.query(`INSERT INTO ${prefix}product_photo(id,mime,content) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`,
+    [hash,'image/'+match[1],Buffer.from(match[2],'base64')]);
+  return '/api/photo?id='+hash;
+}
 await transaction(async tx=>{
   if(pool)await tx.query('CREATE SCHEMA IF NOT EXISTS loja_pdv');
   await tx.query(`CREATE TABLE IF NOT EXISTS ${prefix}store (id integer PRIMARY KEY, device text, state jsonb NOT NULL, updated timestamptz)`);
@@ -49,7 +59,10 @@ await transaction(async tx=>{
   await tx.query(`CREATE TABLE IF NOT EXISTS ${prefix}device_presence (
     id uuid PRIMARY KEY, name text NOT NULL DEFAULT '', last_seen timestamptz
   )`);
-  await tx.query(`INSERT INTO ${prefix}store(id,state) VALUES(1,$1) ON CONFLICT DO NOTHING`,[JSON.stringify(empty())]);
+  await tx.query(`INSERT INTO ${prefix}store(id,state,updated) VALUES(1,$1,now()) ON CONFLICT DO NOTHING`,[JSON.stringify(empty())]);
+  await tx.query(`UPDATE ${prefix}store SET updated=now() WHERE id=1 AND updated IS NULL`);
+  await tx.query(`CREATE TABLE IF NOT EXISTS ${prefix}product_photo(id text PRIMARY KEY,mime text NOT NULL,content bytea NOT NULL)`);
+  await tx.query(`CREATE TABLE IF NOT EXISTS ${prefix}state_delta(version timestamptz PRIMARY KEY,base timestamptz,patch jsonb NOT NULL)`);
   if(admin){
     await auth.initialize(tx);
     await tx.query(`CREATE TABLE IF NOT EXISTS ${prefix}monthly_close (
@@ -61,10 +74,37 @@ export const createOwner=(email,password)=>{
   if(hosted || !admin)throw new Error('Cadastro inicial disponível só pelo ambiente administrativo local.');
   return auth.add(email,password,'owner');
 };
+export async function migrateProductPhotos(){
+  if(hosted)throw new Error('Execute a migração pelo terminal.');
+  return transaction(async tx=>{
+    const {rows:[row]}=await tx.query(`SELECT state FROM ${prefix}store WHERE id=1 FOR UPDATE`);
+    const state=row.state;
+    let products=0;
+    for(const product of Object.values(state.products)){
+      if(typeof product.image!=='string' || !product.image.startsWith('data:'))continue;
+      product.image=await savePhoto(tx,product.image);
+      products++;
+    }
+    const {rows:history}=await tx.query(`SELECT id,payload #>> '{data,image}' AS image
+      FROM ${prefix}operation WHERE payload #>> '{data,image}' LIKE 'data:image/%'`);
+    for(const entry of history){
+      const reference=await savePhoto(tx,entry.image);
+      await tx.query(`UPDATE ${prefix}operation SET payload=jsonb_set(payload,'{data,image}',to_jsonb($2::text))
+        WHERE id=$1`,[entry.id,reference]);
+    }
+    if(products){
+      await tx.query(`UPDATE ${prefix}store SET state=$1,updated=GREATEST(date_trunc('milliseconds',clock_timestamp()),updated+interval '1 millisecond') WHERE id=1`,
+        [JSON.stringify(state)]);
+      await tx.query(`DELETE FROM ${prefix}state_delta`);
+    }
+    return {products,operations:history.length,bytes:Buffer.byteLength(JSON.stringify(state))};
+  });
+}
 const files={
   '/pdv':['index.html','text/html'],
   '/':['index.html','text/html'], '/app.mjs':['app.mjs','text/javascript'],
   '/core.mjs':['core.mjs','text/javascript'], '/style.css':['style.css','text/css'],
+  '/state-patch.mjs':['state-patch.mjs','text/javascript'],
   '/products-excel.mjs':['products-excel.mjs','text/javascript'],
   '/sw.js':['sw.js','text/javascript'], '/manifest.json':['manifest.json','application/manifest+json'],
   '/icon.svg':['icon.svg','image/svg+xml']
@@ -170,8 +210,25 @@ export async function handleRequest(req,res){
       if(path==='/api/state' && req.method==='GET'){
         const device=req.headers['x-pdv-device'];
         if(!admin && typeof device==='string' && uuid.test(device)){
-          await db.query(`INSERT INTO ${prefix}device_presence(id,last_seen) VALUES($1,now())
-            ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen`,[device]);
+          await db.query(`INSERT INTO ${prefix}device_presence AS presence(id,last_seen) VALUES($1,now())
+            ON CONFLICT(id) DO UPDATE SET last_seen=excluded.last_seen
+            WHERE presence.last_seen IS NULL OR presence.last_seen<=now()-interval '15 seconds'`,[device]);
+        }
+        const since=url.searchParams.get('day')===day()?url.searchParams.get('since'):null;
+        const metadata=(await db.query(`SELECT updated,device FROM ${prefix}store WHERE id=1`)).rows[0];
+        const identity=admin?{user:actor,devices:await deviceList(metadata.device)}:{device:device||null,active:true};
+        if(since && since===metadata.updated?.toISOString())return json(res,200,{...metadata,...identity});
+        if(since && metadata.updated && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(since) && Number.isFinite(Date.parse(since))){
+          const {rows:deltas}=await db.query(`SELECT version,base,patch FROM ${prefix}state_delta
+            WHERE version>$1 AND version<=$2 ORDER BY version LIMIT 51`,[new Date(since),metadata.updated]);
+          let version=since;
+          for(const delta of deltas){
+            if(delta.base?.toISOString()!==version)break;
+            version=delta.version.toISOString();
+          }
+          if(deltas.length && deltas.length<=50 && version===metadata.updated.toISOString()){
+            return json(res,200,{...metadata,...identity,...(deltas.length===1?{patch:deltas[0].patch}:{patches:deltas.map(d=>d.patch)})});
+          }
         }
         const data=admin || !hosted?await currentSnapshot():await snapshot();
         return json(res,200,admin?{...data,user:actor,devices:await deviceList(data.device)}:{...data,device:typeof device==='string' && uuid.test(device)?device:null,active:true});
@@ -186,7 +243,8 @@ export async function handleRequest(req,res){
           OR EXISTS(SELECT 1 FROM ${prefix}store WHERE id=1 AND device=$1::text)
           ON CONFLICT(id) DO UPDATE SET name=excluded.name`,[id,name.trim()]);
         if(!result.rowCount)throw fail(404,'Aparelho não encontrado.');
-        return json(res,200,{devices:await deviceList((await snapshot()).device)});
+        const {rows:[metadata]}=await db.query(`SELECT device FROM ${prefix}store WHERE id=1`);
+        return json(res,200,{devices:await deviceList(metadata.device)});
       }
       if(admin && (!operation || release))throw fail(400,'Use o PDV para gerenciar o aparelho.');
       if(['deletePaidExpense','deleteExpense','deletePayment','deletePurchase','deleteSale','deleteRecurring','convertInitialPurchases'].includes(operation?.type) && !admin)
@@ -208,17 +266,34 @@ export async function handleRequest(req,res){
           const recurringChange=operation.type==='recurring';
           const today=recurringChange?day():null;
           const base=recurringChange?materializeRecurring(row.state,today):row.state;
+          if(['product','newEntry'].includes(operation.type) && operation.data?.image?.startsWith('data:')){
+            operation.data.image=await savePhoto(tx,operation.data.image);
+          }
           state=apply(base,operation);
           if(recurringChange) state=materializeRecurring(state,today);
         } catch(error){throw fail(422,error.message);}
         await tx.query(`INSERT INTO ${prefix}operation(id,payload) VALUES($1,$2)`,[operation.id,JSON.stringify(operation)]);
         const {rows:[saved]}=await tx.query(
-          `UPDATE ${prefix}store SET device=$1,state=$2,updated=now() WHERE id=1 RETURNING device,state,updated`,
+          `UPDATE ${prefix}store SET device=$1,state=$2,updated=GREATEST(date_trunc('milliseconds',clock_timestamp()),updated+interval '1 millisecond') WHERE id=1 RETURNING device,state,updated`,
           [admin?row.device:device,JSON.stringify(state)]
         );
+        const patch=statePatch(row.state,state);
+        await tx.query(`INSERT INTO ${prefix}state_delta(version,base,patch) VALUES($1,$2,$3) ON CONFLICT(version) DO UPDATE SET base=NULL`,
+          [saved.updated,row.updated,JSON.stringify(patch)]);
+        await tx.query(`DELETE FROM ${prefix}state_delta WHERE version <
+          (SELECT version FROM ${prefix}state_delta ORDER BY version DESC OFFSET 49 LIMIT 1)`);
+        if(url.searchParams.get('delta')==='1' && row.updated?.toISOString()===operation.baseVersion)
+          return {device:saved.device,updated:saved.updated,patch};
         return saved;
       });
       return json(res,200,admin?result:{...result,device,active:true});
+    }
+    if(path==='/api/photo' && admin && req.method==='GET'){
+      const id=url.searchParams.get('id');
+      if(!/^[a-f0-9]{64}$/.test(id||''))throw fail(404,'Foto indisponível.');
+      const {rows:[photo]}=await db.query(`SELECT mime,content FROM ${prefix}product_photo WHERE id=$1`,[id]);
+      if(!photo)throw fail(404,'Foto indisponível.');
+      return res.writeHead(200,{'Content-Type':photo.mime,'Cache-Control':'private, max-age=31536000, immutable','X-Content-Type-Options':'nosniff'}).end(photo.content);
     }
     if(path==='/excel.js'){
       const script=await readFile(new URL('./node_modules/exceljs/dist/exceljs.min.js',import.meta.url));

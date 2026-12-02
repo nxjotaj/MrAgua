@@ -1,4 +1,5 @@
 import {apply,empty,day,methods,report,businessAnalysis,recurringOccurrences} from './core.mjs';
+import {applyPatch} from './state-patch.mjs';
 const $=id=>document.getElementById(id);
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const currencyFormatter=new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'});
@@ -145,13 +146,16 @@ function status(){
   $('sync').innerHTML=`<span class="dot ${navigator.onLine?'':'offline'}"></span> ${navigator.onLine?'Online':'Offline'} · ${local.queue.length} pendente(s)<small>${local.updated?'Sincronizado '+new Date(local.updated).toLocaleString('pt-BR'):'Sem sincronização registrada'}</small>`;
 }
 async function api(path,body,token=admin?null:localStorage.getItem('loja-access')){
-  const device=pdv && path==='state'?local.device:null;
+  const isState=path.split('?')[0]==='state';
+  const device=pdv && isState?local.device:null;
   if(native)return bridge('api',{path,body,token,device});
-  const res=await fetch('/api/'+path,{method:body?'POST':'GET',signal:path==='state'?AbortSignal.timeout(12000):undefined,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(device?{'X-PDV-Device':device}:{})},body:body?JSON.stringify(body):undefined});
+  const res=await fetch('/api/'+path,{method:body?'POST':'GET',signal:isState?AbortSignal.timeout(12000):undefined,headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...(device?{'X-PDV-Device':device}:{})},body:body?JSON.stringify(body):undefined});
   const data=await res.json().catch(()=>null);
   if(!res.ok || !data) throw Object.assign(new Error(data?.error||'Resposta indisponível.'),{status:res.status});
   return data;
 }
+const baseAfter=(base,result)=>result.state??(result.patches??(result.patch?[result.patch]:[])).reduce(applyPatch,base);
+let lastSyncDay='';
 async function sync(){
   if(running || (!native && !navigator.onLine))return;
   running=true;
@@ -163,11 +167,12 @@ async function sync(){
       while(true){
         const current=await read(), operation=current.queue[0];
         if(!operation)break;
-        const result=await api('sync',{device:current.device,operation,resetVersion:current.base.resetVersion||null});
-        await update(v=>({...v,base:result.state,updated:result.updated,queue:v.queue.filter(o=>o.id!==operation.id)}));
+        const result=await api('sync?delta=1',{device:current.device,operation:{...operation,baseVersion:current.updated},resetVersion:current.base.resetVersion||null});
+        await update(v=>({...v,base:baseAfter(current.base,result),updated:result.updated,queue:v.queue.filter(o=>o.id!==operation.id)}));
       }
     }else{
-      const data=await api('state');
+      const today=day();
+      const data=await api(latest.updated && lastSyncDay===today?'state?'+new URLSearchParams({since:latest.updated,day:today}):'state');
       if(admin && local!==latest)return;
       if(admin){
         account=data.user;
@@ -175,7 +180,8 @@ async function sync(){
         devicesChanged=JSON.stringify(devices)!==JSON.stringify(data.devices||[]);
         devices=data.devices||[];
       }
-      await update(v=>v.queue.length?v:{...v,base:data.state,updated:data.updated,active:admin?Boolean(data.device):data.device===v.device});
+      await update(v=>v.queue.length || v.updated!==latest.updated?v:{...v,base:baseAfter(latest.base,data),updated:data.updated,active:admin?Boolean(data.device):data.device===v.device});
+      lastSyncDay=today;
     }
     if(admin)adminReady=true;
     if(admin && !wasReady){notice();void loadAdminPage();}
@@ -219,8 +225,9 @@ async function loadAdminPage(){
 async function commit(type,data,date=today){
   const operation={id:crypto.randomUUID(),type,date,data};
   if(admin){
-    const result=await api('sync',{operation,resetVersion:local.base.resetVersion||null});
-    await update(v=>({...v,base:result.state,updated:result.updated}));
+    const base=local;
+    const result=await api('sync?delta=1',{operation:{...operation,baseVersion:base.updated},resetVersion:base.base.resetVersion||null});
+    await update(v=>v.updated===base.updated || result.updated>v.updated?{...v,base:baseAfter(base.base,result),updated:result.updated}:v);
     return;
   }
   await update(v=>{
@@ -483,12 +490,27 @@ async function prepareProductImage(file){
 }
 function productForm(id='',code=''){
   const p=state.products[id]||{};
-  return form('product',input('name','Nome','text',p.name)+input('code','Código interno','text',p.code,'')+input('barcode','Código de barras','text',p.barcode||code,'')+input('description','Descrição','text',p.description,'')+input('expiry','Validade (mês e ano)','month',p.expiry||'','')+input('image','Imagem','file','','accept="image/png,image/jpeg,image/webp"')+currency('cost','Custo unitário',decimal(p.cost))+currency('markup','Markup (%)',decimal(p.markup))+currency('price','Preço de venda',p.price?decimal(p.price):'')+'<output id="margin"></output>','Salvar produto',`data-key="${esc(id)}"`);
+  return form('product',input('name','Nome','text',p.name)+input('code','Código interno','text',p.code,'')+input('barcode','Código de barras','text',p.barcode||code,'')+input('description','Descrição','text',p.description,'')+input('category','Categoria','text',p.category||'','')+input('expiry','Vencimento (mês e ano)','month',p.expiry||'','')+input('image','Imagem','file','','accept="image/png,image/jpeg,image/webp"')+currency('cost','Custo unitário',decimal(p.cost))+currency('markup','Markup (%)',decimal(p.markup))+currency('price','Preço de venda',p.price?decimal(p.price):'')+'<output id="margin"></output>','Salvar produto',`data-key="${esc(id)}"`);
+}
+const catalogFilters={};
+const catalogFields={category:'Categoria',code:'Código interno',barcode:'Código de barras',description:'Descrição',stock:'Saldo exato',expiry:'Vencimento',cost:'Custo médio (R$)',price:'Preço (R$)',markup:'Markup efetivo (%)',sold:'Vendido no período'};
+function catalogFilterForm(){
+  return '<details class="catalog-filters"><summary>Filtros do catálogo</summary><div class="columns">'+
+    Object.entries(catalogFields).map(([field,label])=>`<label>${label}<input data-catalog-filter="${field}" type="${field==='expiry'?'month':'text'}" value="${esc(catalogFilters[field]||'')}"></label>`).join('')+
+    '</div>'+button('Limpar filtros','clearCatalogFilters')+'</details>';
+}
+function catalogMatch(id,p,quantities){
+  const values={...p,cost:decimal(p.cost),price:decimal(p.price),markup:p.cost?((p.price/p.cost-1)*100).toFixed(2):'',sold:quantities[id]||0};
+  return Object.entries(catalogFilters).every(([field,query])=>{
+    if(!query)return true;
+    if(['stock','cost','price','markup','sold'].includes(field))return values[field]!=='' && Number(String(values[field]).replace(',','.'))===Number(query.trim().replace(',','.'));
+    return searchText(values[field]).includes(searchText(query.trim()));
+  });
 }
 function productRows(){
   const r=report(state,start,end);
-  return table(['Produto','Código','Saldo','Custo médio','Preço','Markup efetivo','Vendido',''],products().map(([id,p])=>[
-    (p.image&&/^data:image\/(png|jpeg|webp);base64,/.test(p.image)?`<img class="thumb" src="${esc(p.image)}" alt=""> `:'')+esc(p.name),esc(p.barcode||p.code),p.stock,money(p.cost),money(p.price),p.cost?((p.price/p.cost-1)*100).toFixed(2)+'%':'—',r.quantities[id]||0,button('Editar','edit',id)+button('Histórico','productHistory',id)+button('Excluir','archiveProduct',id)]));
+  return table(['Produto','Código','Categoria','Vencimento','Saldo','Custo médio','Preço','Markup efetivo','Vendido',''],products().filter(([id,p])=>catalogMatch(id,p,r.quantities)).map(([id,p])=>[
+    (p.image&&(/^[\/]api\/photo\?id=[a-f0-9]{64}$/.test(p.image)||/^data:image\/(png|jpeg|webp);base64,/.test(p.image))?`<img loading="lazy" class="thumb" src="${esc(p.image)}" alt=""> `:'')+esc(p.name),esc(p.barcode||p.code),esc(p.category||'—'),p.expiry?esc(p.expiry.split('-').reverse().join('/')):'—',p.stock,money(p.cost),money(p.price),p.cost?((p.price/p.cost-1)*100).toFixed(2)+'%':'—',r.quantities[id]||0,button('Editar','edit',id)+button('Histórico','productHistory',id)+button('Excluir','archiveProduct',id)]));
 }
 function archivedProducts(){
   const excluded=Object.entries(state.products).filter(([,p])=>p.archivedAt);
@@ -497,7 +519,7 @@ function archivedProducts(){
     esc(p.name),esc(p.barcode||p.code),p.stock,button('Restaurar','restoreProduct',id)+button('Histórico','productHistory',id)
   ])));
 }
-const stockPages={stockBalances:{page:1,size:20},stockMovements:{page:1,size:20}};
+const stockPages={stockBalances:{page:1,size:20},stockMovements:{page:1,size:20},stockLosses:{page:1,size:20}};
 function paginateStock(id,rows,label,renderRows){
   const settings=stockPages[id];
   const pages=Math.max(1,Math.ceil(rows.length/settings.size));
@@ -519,6 +541,14 @@ function stockMovements(){
   const rows=state.ledger.filter(r=>['Compra','Saída','Ajuste de entrada','Venda','Estorno','Saldo inicial'].includes(r.kind)).slice().reverse();
   return paginateStock('stockMovements',rows,'Movimentações',page=>ledger(page,deleteEntry));
 }
+function stockLosses(){
+  const losses=state.ledger.filter(r=>r.kind==='Saída').slice().reverse();
+  const total=losses.reduce((sum,r)=>sum+r.value,0);
+  return `<p class="muted">${losses.length} baixas · Prejuízo total a custo: ${money(total)}</p>`+
+    paginateStock('stockLosses',losses,'Baixas',rows=>table(['Data','Produto','Motivo','Quantidade','Prejuízo'],
+      rows.map(r=>[displayDate(r.date),esc(r.name),esc(r.reason),r.qty,money(r.value)])));
+}
+const stockListView={stockBalances,stockMovements,stockLosses};
 function stockView(){
   const active=Object.values(state.products).filter(item=>!item.archivedAt);
   const history=Object.entries(state.inventories||{}).sort(([a],[b])=>b.localeCompare(a));
@@ -530,7 +560,8 @@ function stockView(){
       table(['Mês','Data da contagem','Produtos contados',''],history.map(([key,entry])=>[
         esc(key.split('-').reverse().join('/')),displayDate(entry.date),entry.entries.length,button('Ver contagem','inventoryHistory',key)
       ])))+
-    card('Movimentações do estoque',`<div id="stockMovements">${stockMovements()}</div>`);
+    card('Movimentações do estoque',`<div id="stockMovements">${stockMovements()}</div>`)+
+    card('Perdas e consumo próprio',`<div id="stockLosses">${stockLosses()}</div>`);
 }
 function cashView(){
   if(pdv)return card('Aparelho do PDV',`<p>${local.active?'Este aparelho está ativo.':'Ative este aparelho online para começar a operar.'}</p>`+
@@ -648,7 +679,7 @@ function render(){
   $('view').innerHTML={
     configuracoes:settingsView,
     painel:dashboard,analise:businessView,venda:saleView,estoque:stockView,caixa:cashView,receber:receivable,despesas:expenses,
-    produtos:()=>card('Catálogo',lookup()+'<div class="actions">'+button('Novo produto','edit')+button('Exportar Excel','exportProducts')+button('Importar Excel','importProducts')+'</div>'+`<p class="muted">Volumes de ${start} a ${end}</p><div id="productRows">${productRows()}</div>`)+archivedProducts(),
+    produtos:()=>card('Catálogo',lookup()+catalogFilterForm()+'<div class="actions">'+button('Novo produto','edit')+button('Exportar Excel','exportProducts')+button('Importar Excel','importProducts')+'</div>'+`<p class="muted">Volumes de ${start} a ${end}</p><div id="productRows">${productRows()}</div>`)+archivedProducts(),
     taxas:()=>`<div class="columns">${['Crédito','Débito'].map(m=>card(m,form('rate',currency('bps','Taxa percentual',decimal(state.rates[m]?.bps))+currency('fixed','Taxa fixa por operação',decimal(state.rates[m]?.fixed)),'Salvar taxa',`data-key="${m}"`))).join('')}</div>`
   }[page]();
   status();
@@ -668,6 +699,7 @@ function renderPdv(){
         ${button('<span aria-hidden="true">↗</span><div>Venda<small>Registrar saída de produtos</small></div>','pdvStart','Venda')}
         ${button('<span aria-hidden="true">＋</span><div>Entrada<small>Receber mercadoria</small></div>','pdvStart','Entrada')}
       </div>
+      ${button('Total de Vendas','pdvSalesTotals')}
       <div class="pdv-device"><p>Aparelho ${local.active?'ativo':'inativo'}</p>${button('Configurar aparelho','pdvSetup')}</div>
       ${native?'':`<a class="pdv-admin-link" href="${esc(peer||'/')}">Painel de gestão ↗</a>`}
     </div>`;
@@ -704,7 +736,7 @@ function manualResults(){
 }
 function newPdvProduct(code=''){
   const body=input('name','Nome')+input('code','Código interno','text','','')+input('barcode','Código de barras','text',code,'')+
-    input('description','Descrição','text','','')+input('expiry','Validade (mês e ano)','month','','')+input('image','Imagem','file','','accept="image/png,image/jpeg,image/webp"')+
+    input('description','Descrição','text','','')+input('category','Categoria','text','','')+input('expiry','Vencimento (mês e ano)','month','','')+input('image','Imagem','file','','accept="image/png,image/jpeg,image/webp"')+
     currency('cost','Valor de compra por unidade')+currency('price','Valor de venda por unidade')+currency('markup','Markup (%)')+
     '<output></output>'+input('qty','Quantidade','number','','required min="1" step="1"')+payment(methods.slice(0,4))+check('paid','Compra paga');
   dialog('Novo produto',form('newEntry',body,'Cadastrar e confirmar entrada'));
@@ -821,6 +853,10 @@ document.addEventListener('input',e=>{
     }
   }
   const el=e.target;
+  if(el.dataset.catalogFilter){
+    catalogFilters[el.dataset.catalogFilter]=el.value;
+    $('productRows').innerHTML=productRows();
+  }
   if(el.id==='search'){
     search=el.value;
     if($('pdv-results'))$('pdv-results').innerHTML=manualResults();
@@ -845,7 +881,7 @@ document.addEventListener('change',e=>{
   const stockList=e.target.dataset.stockSize;
   if(stockList && Object.hasOwn(stockPages,stockList)){
     stockPages[stockList]={page:1,size:Number(e.target.value)};
-    $(stockList).innerHTML=stockList==='stockBalances'?stockBalances():stockMovements();
+    $(stockList).innerHTML=stockListView[stockList]();
     $(stockList).querySelector('select').focus();
   }
   if(e.target.name==='operation' && e.target.form?.dataset.type==='pdvSale'){
@@ -868,6 +904,21 @@ document.addEventListener('click',async e=>{
   const finish=labels[action]?pending(el,labels[action]):null;
   try{
     switch(action){
+      case 'clearCatalogFilters':
+        for(const field of Object.keys(catalogFilters))delete catalogFilters[field];
+        for(const field of document.querySelectorAll('[data-catalog-filter]'))field.value='';
+        $('productRows').innerHTML=productRows();
+        break;
+      case 'pdvSalesTotals': {
+        const date=day();
+        const monthStart=date.slice(0,7)+'-01';
+        dialog('Total de Vendas',table(['Período','Vendas após estornos'],[
+          ['Hoje · '+displayDate(date),money(report(state,date,date).sold)],
+          ['Este mês · '+date.slice(0,7).split('-').reverse().join('/'),money(report(state,monthStart,date).sold)]
+        ]));
+        break;
+      }
+
       case 'stockActions':
         dialog(esc(state.products[value].name),'<div class="stock-action-list">'+[
           ['Entrada','stockIn'],['Saída','stockOut'],['Ajustar saldo','stockAdjust'],
@@ -878,7 +929,7 @@ document.addEventListener('click',async e=>{
         if(!Object.hasOwn(stockPages,value))break;
         stockPages[value].page=Math.max(1,stockPages[value].page+Number(el.dataset.delta));
         const list=$(value);
-        list.innerHTML=value==='stockBalances'?stockBalances():stockMovements();
+        list.innerHTML=stockListView[value]();
         list.querySelector('select').focus({preventScroll:true});
         list.scrollIntoView({block:'nearest'});
         break;
@@ -947,7 +998,7 @@ document.addEventListener('click',async e=>{
           currency('cost','Custo de compra por unidade',decimal(product.lastCost??product.cost))+
           payment(methods.slice(0,4))+check('paid','Compra paga'),'Confirmar entrada',attrs));
         else dialog(action==='stockOut'?'Saída de estoque':'Ajustar saldo',
-          form(action==='stockOut'?'out':'stockAdjust',description+quantity+input('reason','Motivo'),'Confirmar',attrs));
+          form(action==='stockOut'?'out':'stockAdjust',description+quantity+(action==='stockOut'?select('reason','Motivo da baixa',['Vencimento','Dano / avaria','Extravio','Consumo próprio','Outra perda']):input('reason','Motivo')),'Confirmar',attrs));
         break;
       }
       case 'inventory': {
@@ -1171,7 +1222,7 @@ document.addEventListener('submit',async e=>{
     if(type==='pay')data.target=key;
     if(['cancel','creditPayment','settle'].includes(type))data.sale=key;
     if(['product','newEntry'].includes(type)){
-      data.image=state.products[key]?.image||'';
+      delete data.image;
       if(d.image.size){
         control.innerHTML=loadingContent('Preparando foto…');
         try{data.image=await prepareProductImage(d.image);}

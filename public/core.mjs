@@ -94,8 +94,9 @@ export function apply(previous, op) {
       const barcode=String(d.barcode || '').trim();
       require(availableBarcode(key,barcode),'Código de barras já cadastrado.');
       require(!d.expiry || (typeof d.expiry==='string' && /^\d{4}-(0[1-9]|1[0-2])$/.test(d.expiry)),'Validade inválida.');
-      s.products[key]={...p,name:label(d.name),code:d.code || key.slice(0,8),barcode,description:d.description || '',image:d.image || '',cost:p.stock ? p.cost : amount(d.cost),price:amount(d.price,1),markup:amount(d.markup)};
+      s.products[key]={...p,name:label(d.name),code:d.code || key.slice(0,8),barcode,description:d.description || '',image:d.image ?? p.image ?? '',cost:p.stock ? p.cost : amount(d.cost),price:amount(d.price,1),markup:amount(d.markup)};
       s.products[key].expiry=d.expiry??p.expiry??'';
+      s.products[key].category=d.category?.trim()?label(d.category):d.category===''?'':p.category??'';
       break;
     }
     case 'archiveProduct':
